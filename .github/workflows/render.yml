@@ -1,0 +1,131 @@
+name: Render
+
+on:
+  workflow_dispatch:
+    inputs:
+      project:
+        description: "Nama folder project di projects/ (contoh: gembok)"
+        required: true
+        default: "gembok"
+        type: string
+      composition:
+        description: "ID komposisi Remotion (contoh: PinTumblerExplainer)"
+        required: true
+        default: "PinTumblerExplainer"
+        type: string
+      output:
+        description: "Nama file hasil tanpa .mp4 (contoh: gembok)"
+        required: true
+        default: "gembok"
+        type: string
+      release:
+        description: "Buat GitHub Release berisi mp4 (bisa diunduh langsung dari HP)"
+        required: false
+        default: true
+        type: boolean
+  push:
+    paths:
+      - "projects/**"
+
+permissions:
+  contents: write
+
+jobs:
+  setup:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.detect.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      - name: Tentukan project yang dirender
+        id: detect
+        env:
+          EVENT: ${{ github.event_name }}
+          IN_PROJECT: ${{ inputs.project }}
+          IN_COMPOSITION: ${{ inputs.composition }}
+          IN_OUTPUT: ${{ inputs.output }}
+          IN_RELEASE: ${{ inputs.release }}
+        run: |
+          if [ "$EVENT" = "workflow_dispatch" ]; then
+            MATRIX=$(jq -cn \
+              --arg project "$IN_PROJECT" \
+              --arg composition "$IN_COMPOSITION" \
+              --arg output "$IN_OUTPUT" \
+              --argjson release "$IN_RELEASE" \
+              '[{project:$project, composition:$composition, output:$output, release:$release}]')
+          else
+            # Push: render project yang foldernya berubah.
+            # Tiap project wajib punya render.json: {"composition":"...","output":"..."}
+            CHANGED=$(git diff --name-only HEAD~1 HEAD -- 'projects/**' \
+              | cut -d/ -f2 | sort -u)
+            MATRIX='[]'
+            for p in $CHANGED; do
+              if [ -f "projects/$p/render.json" ]; then
+                ENTRY=$(jq -c --arg project "$p" \
+                  '{project:$project, composition:.composition, output:.output, release:true}' \
+                  "projects/$p/render.json")
+                MATRIX=$(echo "$MATRIX" | jq -c --argjson e "$ENTRY" '. + [$e]')
+              else
+                echo "Lewati $p: tidak ada render.json"
+              fi
+            done
+          fi
+          echo "Matrix: $MATRIX"
+          echo "matrix=$MATRIX" >> "$GITHUB_OUTPUT"
+
+  render:
+    needs: setup
+    if: needs.setup.outputs.matrix != '[]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.setup.outputs.matrix) }}
+    concurrency:
+      group: render-${{ matrix.project }}-${{ matrix.composition }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: projects/${{ matrix.project }}/package-lock.json
+
+      - name: Install dependensi
+        working-directory: projects/${{ matrix.project }}
+        run: npm ci
+
+      - name: Siapkan browser Remotion
+        working-directory: projects/${{ matrix.project }}
+        run: npx remotion browser ensure
+
+      - name: Render video
+        working-directory: projects/${{ matrix.project }}
+        run: >-
+          npx remotion render ${{ matrix.composition }}
+          out/${{ matrix.output }}.mp4 --codec=h264
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.output }}-${{ github.run_number }}
+          path: projects/${{ matrix.project }}/out/${{ matrix.output }}.mp4
+          retention-days: 90
+          if-no-files-found: error
+
+      - name: Buat GitHub Release
+        if: matrix.release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: >-
+          gh release create
+          "render-${{ matrix.output }}-${{ github.run_number }}"
+          "projects/${{ matrix.project }}/out/${{ matrix.output }}.mp4"
+          --title "${{ matrix.output }} (render #${{ github.run_number }})"
+          --notes "Hasil render Remotion project ${{ matrix.project }}, komposisi ${{ matrix.composition }}."
